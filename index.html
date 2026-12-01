@@ -316,6 +316,25 @@
     .q-status { font-size: 0.68rem; font-weight: 600; flex-shrink: 0; color: var(--muted); font-variant-numeric: tabular-nums; }
     .q-status.ok { color: #6fd396; }
     .q-status.err { color: #e58e88; }
+    .q-right { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .q-cancel {
+      width: 18px;
+      height: 18px;
+      border: none;
+      border-radius: 50%;
+      background: transparent;
+      color: var(--muted);
+      font-size: 0.95rem;
+      line-height: 1;
+      display: inline-grid;
+      place-items: center;
+      cursor: pointer;
+      padding: 0;
+      transition: color 0.12s ease, background 0.12s ease;
+    }
+    .q-cancel:hover,
+    .q-cancel:active { color: #e58e88; background: rgba(229, 142, 136, 0.14); }
+    .drop-zone.locked { opacity: 0.52; pointer-events: none; }
     .bar-bg {
       display: none;
       height: 4px;
@@ -580,12 +599,20 @@
 
     const CHUNK_SIZE = 64 * 1024;
     const CHUNK_TIMEOUT_MS = 30000;
+    const RECONNECT_DELAYS = [1500, 3000, 5000, 8000, 10000];
 
     let peer = null;
     let conn = null;
     let isConnected = false;
+    let isConnecting = false;
     let isSending = false;
-    let selectedFiles = [];
+    let peerScriptLoading = false;
+    let connectAttemptId = 0;
+    let connectTimeout = null;
+    let reconnectTimer = null;
+    let reconnectCount = 0;
+    let nextQueueItemId = 1;
+    let queueItems = []; // { qid, file, status: 'pending'|'sending'|'sent'|'failed'|'aborted', uploadId, aborted }
     const pendingAcks = new Map();
 
     function getHostPeerId() {
@@ -604,12 +631,18 @@
       updateSendBtnState();
     }
 
+    function pendingCount() {
+      return queueItems.filter((it) => it.status === 'pending' || it.status === 'failed').length;
+    }
+
     function updateSendBtnState() {
+      dropzone.classList.toggle('locked', isSending);
+      fileInput.disabled = isSending;
       if (isSending) {
         sendBtn.disabled = true;
         return;
       }
-      sendBtn.disabled = !(isConnected && selectedFiles.length > 0);
+      sendBtn.disabled = !(isConnected && pendingCount() > 0);
     }
 
     function rejectAllAcks(reason) {
@@ -620,55 +653,134 @@
       pendingAcks.clear();
     }
 
-    function connectToHost() {
+    function rejectAcksForUpload(uploadId, reason) {
+      pendingAcks.forEach((entry, key) => {
+        if (entry.uploadId === uploadId) {
+          clearTimeout(entry.timer);
+          pendingAcks.delete(key);
+          entry.reject(new Error(reason));
+        }
+      });
+    }
+
+    function clearConnectTimers() {
+      if (connectTimeout) {
+        clearTimeout(connectTimeout);
+        connectTimeout = null;
+      }
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+    }
+
+    function scheduleAutoReconnect() {
+      if (!HOST_PEER_ID || isConnected || isConnecting || reconnectTimer) return;
+      const delay = RECONNECT_DELAYS[Math.min(reconnectCount, RECONNECT_DELAYS.length - 1)];
+      reconnectCount++;
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (!isConnected && !isConnecting && !document.hidden) {
+          connectToHost(true);
+        }
+      }, delay);
+    }
+
+    function ensurePeerJsLoaded() {
+      if (typeof Peer !== 'undefined') return Promise.resolve(true);
+      if (peerScriptLoading) return Promise.resolve(false);
+      peerScriptLoading = true;
+      return new Promise((resolve) => {
+        const sc = document.createElement('script');
+        sc.src = 'https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js';
+        sc.onload = () => { peerScriptLoading = false; resolve(typeof Peer !== 'undefined'); };
+        sc.onerror = () => { peerScriptLoading = false; resolve(false); };
+        document.head.appendChild(sc);
+      });
+    }
+
+    function connectToHost(isAuto) {
       if (!HOST_PEER_ID) {
         setConnUI('err', 'No QR code');
         return;
       }
       if (typeof Peer === 'undefined') {
-        setConnUI('err', 'Offline — Tap to retry');
+        setConnUI('wait', 'Connecting...');
+        ensurePeerJsLoaded().then((loaded) => {
+          if (loaded) {
+            connectToHost(isAuto);
+          } else {
+            setConnUI('err', 'Offline — Tap to retry');
+            scheduleAutoReconnect();
+          }
+        });
         return;
       }
 
+      clearConnectTimers();
+      const myAttempt = ++connectAttemptId;
       isConnected = false;
+      isConnecting = true;
       setConnUI('wait', 'Connecting...');
 
+      if (conn) {
+        const oldConn = conn;
+        conn = null;
+        try { oldConn.close(); } catch (e) {}
+      }
       if (peer) {
-        try { peer.destroy(); } catch (e) {}
+        const oldPeer = peer;
         peer = null;
+        try { oldPeer.destroy(); } catch (e) {}
       }
 
-      peer = new Peer({
-        debug: 0,
-        config: {
-          iceServers: [
-            { urls: 'stun:stun.l.google.com:19302' },
-            { urls: 'stun:stun1.l.google.com:19302' },
-            { urls: 'stun:stun2.l.google.com:19302' },
-            { urls: 'stun:stun.cloudflare.com:3478' }
-          ]
-        }
-      });
+      let myPeer;
+      try {
+        myPeer = new Peer({
+          debug: 0,
+          config: {
+            iceServers: [
+              { urls: 'stun:stun.l.google.com:19302' },
+              { urls: 'stun:stun1.l.google.com:19302' },
+              { urls: 'stun:stun2.l.google.com:19302' },
+              { urls: 'stun:stun.cloudflare.com:3478' }
+            ]
+          }
+        });
+      } catch (e) {
+        isConnecting = false;
+        setConnUI('err', 'Retry');
+        scheduleAutoReconnect();
+        return;
+      }
+      peer = myPeer;
 
-      const connectTimeout = setTimeout(() => {
-        if (!isConnected) {
-          setConnUI('err', 'Retry');
-        }
+      connectTimeout = setTimeout(() => {
+        if (myAttempt !== connectAttemptId || isConnected) return;
+        isConnecting = false;
+        setConnUI('err', 'Retry');
+        scheduleAutoReconnect();
       }, 15000);
 
-      peer.on('open', () => {
-        conn = peer.connect(HOST_PEER_ID, {
+      myPeer.on('open', () => {
+        if (myAttempt !== connectAttemptId || peer !== myPeer) return;
+        const myConn = myPeer.connect(HOST_PEER_ID, {
           reliable: true,
           serialization: 'binary'
         });
+        conn = myConn;
 
-        conn.on('open', () => {
-          clearTimeout(connectTimeout);
+        myConn.on('open', () => {
+          if (myAttempt !== connectAttemptId || conn !== myConn) return;
+          clearConnectTimers();
           isConnected = true;
+          isConnecting = false;
+          reconnectCount = 0;
           setConnUI('ok', 'Connected');
         });
 
-        conn.on('data', (msg) => {
+        myConn.on('data', (msg) => {
+          if (myAttempt !== connectAttemptId || conn !== myConn) return;
           if (!msg || typeof msg !== 'object') return;
 
           if (msg.type === 'beat') {
@@ -697,42 +809,87 @@
           }
         });
 
-        conn.on('close', () => {
-          clearTimeout(connectTimeout);
+        myConn.on('close', () => {
+          if (myAttempt !== connectAttemptId || conn !== myConn) return;
+          clearConnectTimers();
           isConnected = false;
+          isConnecting = false;
           rejectAllAcks('Connection closed');
           setConnUI('err', 'Reconnect');
+          scheduleAutoReconnect();
         });
 
-        conn.on('error', () => {
-          clearTimeout(connectTimeout);
+        myConn.on('error', () => {
+          if (myAttempt !== connectAttemptId || conn !== myConn) return;
+          clearConnectTimers();
           isConnected = false;
+          isConnecting = false;
           rejectAllAcks('Connection error');
           setConnUI('err', 'Retry');
+          scheduleAutoReconnect();
         });
       });
 
-      peer.on('error', (err) => {
-        clearTimeout(connectTimeout);
+      myPeer.on('disconnected', () => {
+        if (myAttempt !== connectAttemptId || peer !== myPeer) return;
+        if (isConnected) {
+          try { myPeer.reconnect(); } catch (e) {}
+        } else {
+          isConnecting = false;
+          setConnUI('err', 'Reconnect');
+          scheduleAutoReconnect();
+        }
+      });
+
+      myPeer.on('error', (err) => {
+        if (myAttempt !== connectAttemptId || peer !== myPeer) return;
+        clearConnectTimers();
         isConnected = false;
+        isConnecting = false;
         rejectAllAcks('Peer error');
         const msg = (err && err.type === 'peer-unavailable') ? 'Offline' : 'Retry';
         setConnUI('err', msg);
+        scheduleAutoReconnect();
       });
     }
 
     connBar.addEventListener('click', () => {
-      if (!isConnected && HOST_PEER_ID) {
-        connectToHost();
+      if (!isConnected && !isConnecting && HOST_PEER_ID) {
+        reconnectCount = 0;
+        connectToHost(false);
       }
     });
 
-    connectToHost();
+    function triggerWakeReconnect() {
+      if (document.hidden || !HOST_PEER_ID) return;
+      const dcClosed = conn && conn.dataChannel && conn.dataChannel.readyState === 'closed';
+      const iceDead = conn && conn.peerConnection &&
+        (conn.peerConnection.iceConnectionState === 'failed' || conn.peerConnection.iceConnectionState === 'closed');
+      if (!isConnected || dcClosed || iceDead) {
+        if (dcClosed || iceDead) {
+          isConnected = false;
+          rejectAllAcks('Connection closed');
+        }
+        if (!isConnecting) {
+          reconnectCount = 0;
+          connectToHost(true);
+        }
+      }
+    }
+
+    window.addEventListener('online', triggerWakeReconnect);
+    window.addEventListener('pageshow', triggerWakeReconnect);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) triggerWakeReconnect();
+    });
+
+    connectToHost(false);
 
     // =========================================================================
-    // FILE PICKER, DRAG & DROP & P2P CHUNKED STREAMING
+    // FILE PICKER, DRAG & DROP, CANCEL/ABORT & P2P CHUNKED STREAMING
     // =========================================================================
     function formatSize(bytes) {
+      if (!bytes || bytes <= 0) return '0 KB';
       if (bytes >= 1024 * 1024 * 1024) return (bytes / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
       if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
       return Math.max(1, Math.round(bytes / 1024)) + ' KB';
@@ -762,7 +919,7 @@
           reject(new Error('Timed out'));
         }, CHUNK_TIMEOUT_MS);
 
-        pendingAcks.set(key, { resolve, reject, timer });
+        pendingAcks.set(key, { resolve, reject, timer, uploadId: payload.id });
 
         try {
           conn.send(payload);
@@ -774,16 +931,36 @@
       });
     }
 
-    fileInput.addEventListener('change', () => {
-      selectedFiles = Array.prototype.slice.call(fileInput.files || []);
+    function addPickedFiles(fileList) {
+      if (isSending || !fileList || !fileList.length) return;
+      queueItems = queueItems.filter((it) => it.status === 'pending' || it.status === 'failed');
+      Array.prototype.slice.call(fileList).forEach((f) => {
+        const dup = queueItems.some((it) =>
+          it.file.name === f.name && it.file.size === f.size && it.file.lastModified === f.lastModified
+        );
+        if (!dup) {
+          queueItems.push({
+            qid: nextQueueItemId++,
+            file: f,
+            status: 'pending',
+            uploadId: null,
+            aborted: false
+          });
+        }
+      });
       renderQueue();
       sendBtn.textContent = 'Send';
       updateSendBtnState();
+    }
+
+    fileInput.addEventListener('change', () => {
+      addPickedFiles(fileInput.files);
+      fileInput.value = '';
     });
 
     dropzone.addEventListener('dragover', (e) => {
       e.preventDefault();
-      dropzone.classList.add('dragover');
+      if (!isSending) dropzone.classList.add('dragover');
     });
     dropzone.addEventListener('dragleave', () => {
       dropzone.classList.remove('dragover');
@@ -791,52 +968,130 @@
     dropzone.addEventListener('drop', (e) => {
       e.preventDefault();
       dropzone.classList.remove('dragover');
-      if (e.dataTransfer && e.dataTransfer.files) {
-        selectedFiles = Array.prototype.slice.call(e.dataTransfer.files);
-        renderQueue();
-        sendBtn.textContent = 'Send';
-        updateSendBtnState();
+      if (!isSending && e.dataTransfer && e.dataTransfer.files) {
+        addPickedFiles(e.dataTransfer.files);
       }
     });
 
+    function cancelOrAbortItem(qid) {
+      const idx = queueItems.findIndex((it) => it.qid === qid);
+      if (idx === -1) return;
+      const entry = queueItems[idx];
+
+      if (!isSending) {
+        queueItems.splice(idx, 1);
+        renderQueue();
+        if (queueItems.length === 0) sendBtn.textContent = 'Send';
+        updateSendBtnState();
+        return;
+      }
+
+      if (entry.status === 'pending' || entry.status === 'sending') {
+        entry.aborted = true;
+        entry.status = 'aborted';
+        if (entry.uploadId) {
+          rejectAcksForUpload(entry.uploadId, 'Aborted');
+          if (conn && isConnected) {
+            try { conn.send({ type: 'abort', id: entry.uploadId }); } catch (e) {}
+          }
+        }
+        const row = document.getElementById('q-item-' + entry.qid);
+        const st = document.getElementById('st-' + entry.qid);
+        const btn = document.getElementById('x-' + entry.qid);
+        if (row) row.classList.remove('sending');
+        if (st) {
+          st.textContent = 'Canceled';
+          st.className = 'q-status err';
+        }
+        if (btn) btn.style.display = 'none';
+      }
+    }
+
     function renderQueue() {
       queueEl.innerHTML = '';
-      queueEl.classList.toggle('has-files', selectedFiles.length > 0);
-      selectedFiles.forEach((f, i) => {
+      queueEl.classList.toggle('has-files', queueItems.length > 0);
+      queueItems.forEach((entry) => {
         const div = document.createElement('div');
-        div.className = 'q-item';
-        div.id = 'q-item-' + i;
+        div.className = 'q-item' + (entry.status === 'sending' ? ' sending' : '');
+        div.id = 'q-item-' + entry.qid;
+
+        let stText = formatSize(entry.file.size);
+        let stClass = 'q-status';
+        if (entry.status === 'sent') {
+          stText = 'Sent ✓';
+          stClass = 'q-status ok';
+        } else if (entry.status === 'failed') {
+          stText = 'Connection lost';
+          stClass = 'q-status err';
+        } else if (entry.status === 'aborted') {
+          stText = 'Canceled';
+          stClass = 'q-status err';
+        }
+
+        const showCancel = entry.status !== 'sent' && entry.status !== 'aborted';
         div.innerHTML =
           '<div class="q-top">' +
             '<span class="q-name"></span>' +
-            '<span class="q-status" id="st-' + i + '">' + formatSize(f.size) + '</span>' +
+            '<span class="q-right">' +
+              '<span class="' + stClass + '" id="st-' + entry.qid + '">' + stText + '</span>' +
+              (showCancel ? '<button type="button" class="q-cancel" id="x-' + entry.qid + '" aria-label="Cancel file">&times;</button>' : '') +
+            '</span>' +
           '</div>' +
-          '<div class="bar-bg"><div class="bar-fill" id="bar-' + i + '"></div></div>';
-        div.querySelector('.q-name').textContent = f.name;
+          '<div class="bar-bg"><div class="bar-fill" id="bar-' + entry.qid + '"></div></div>';
+        div.querySelector('.q-name').textContent = entry.file.name;
+        const cancelBtn = div.querySelector('.q-cancel');
+        if (cancelBtn) {
+          cancelBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            cancelOrAbortItem(entry.qid);
+          });
+        }
         queueEl.appendChild(div);
       });
     }
 
-    async function sendFileP2P(file, index) {
-      const item = document.getElementById('q-item-' + index);
-      const st = document.getElementById('st-' + index);
-      const bar = document.getElementById('bar-' + index);
-      if (item) item.classList.add('sending');
+    async function sendFileP2P(entry) {
+      if (entry.aborted || entry.status === 'sent') return;
+      const item = document.getElementById('q-item-' + entry.qid);
+      const st = document.getElementById('st-' + entry.qid);
+      const bar = document.getElementById('bar-' + entry.qid);
+      const cancelBtn = document.getElementById('x-' + entry.qid);
 
-      const uploadId = Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 9);
+      entry.status = 'sending';
+      entry.uploadId = Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 9);
+      if (item) item.classList.add('sending');
+      if (st) {
+        st.className = 'q-status';
+        st.textContent = '0%';
+      }
+
+      const file = entry.file;
       const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
 
       for (let chunkIdx = 0; chunkIdx < totalChunks; chunkIdx++) {
+        if (entry.aborted) {
+          entry.status = 'aborted';
+          if (item) item.classList.remove('sending');
+          if (st) {
+            st.textContent = 'Canceled';
+            st.className = 'q-status err';
+          }
+          if (cancelBtn) cancelBtn.style.display = 'none';
+          return;
+        }
+
         const start = chunkIdx * CHUNK_SIZE;
         const end = Math.min(file.size, start + CHUNK_SIZE);
         const buf = await readBlobAsArrayBuffer(file.slice(start, end));
+        if (entry.aborted) return;
 
         let ack = null;
         for (let attempt = 1; attempt <= 2; attempt++) {
           try {
             ack = await sendChunkAndWaitAck({
               type: 'chunk',
-              id: uploadId,
+              id: entry.uploadId,
               chunk: chunkIdx,
               total: totalChunks,
               offset: start,
@@ -846,43 +1101,80 @@
             });
             break;
           } catch (err) {
-            if (attempt >= 2 || !isConnected) {
-              st.textContent = 'Connection lost';
-              st.className = 'q-status err';
+            if (entry.aborted || (err && err.message === 'Aborted')) {
+              entry.status = 'aborted';
+              if (item) item.classList.remove('sending');
+              if (st) {
+                st.textContent = 'Canceled';
+                st.className = 'q-status err';
+              }
+              if (cancelBtn) cancelBtn.style.display = 'none';
               return;
             }
-            st.textContent = 'Retrying...';
+            if (attempt >= 2 || !isConnected) {
+              entry.status = 'failed';
+              if (item) item.classList.remove('sending');
+              if (st) {
+                st.textContent = 'Connection lost';
+                st.className = 'q-status err';
+              }
+              return;
+            }
+            if (st) st.textContent = 'Retrying...';
             await new Promise((r) => setTimeout(r, 600));
           }
         }
 
+        if (entry.aborted) return;
+
         if (!ack || !ack.ok) {
-          st.textContent = (ack && ack.error) ? ack.error : 'Rejected';
-          st.className = 'q-status err';
+          entry.status = 'failed';
+          if (item) item.classList.remove('sending');
+          if (st) {
+            st.textContent = (ack && ack.error) ? ack.error : 'Rejected';
+            st.className = 'q-status err';
+          }
           return;
         }
 
         const pct = Math.round(((chunkIdx + 1) / totalChunks) * 100);
-        bar.style.width = pct + '%';
-        st.textContent = pct < 100 ? pct + '%' : 'Sent ✓';
-        if (pct >= 100) st.className = 'q-status ok';
+        if (bar) bar.style.width = pct + '%';
+        if (st) st.textContent = pct < 100 ? pct + '%' : 'Sent ✓';
+        if (pct >= 100) {
+          entry.status = 'sent';
+          if (st) st.className = 'q-status ok';
+          if (cancelBtn) cancelBtn.style.display = 'none';
+        }
       }
     }
 
     sendBtn.addEventListener('click', async () => {
-      if (!selectedFiles.length || !isConnected || isSending) return;
+      if (!pendingCount() || !isConnected || isSending) return;
       isSending = true;
-      sendBtn.disabled = true;
+      updateSendBtnState();
       sendBtn.textContent = 'Sending...';
 
-      for (let i = 0; i < selectedFiles.length; i++) {
-        await sendFileP2P(selectedFiles[i], i);
+      const batch = queueItems.filter((it) => it.status === 'pending' || it.status === 'failed');
+      for (let i = 0; i < batch.length; i++) {
+        if (batch[i].aborted) continue;
+        batch[i].status = 'pending';
+        await sendFileP2P(batch[i]);
       }
 
       isSending = false;
-      sendBtn.textContent = 'Sent ✓';
       fileInput.value = '';
-      selectedFiles = [];
+
+      const failedLeft = queueItems.filter((it) => it.status === 'failed');
+      const sentCount = batch.filter((it) => it.status === 'sent').length;
+
+      if (failedLeft.length > 0) {
+        queueItems = failedLeft;
+        renderQueue();
+        sendBtn.textContent = 'Send';
+      } else {
+        queueItems = [];
+        sendBtn.textContent = sentCount > 0 ? 'Sent ✓' : 'Send';
+      }
       updateSendBtnState();
     });
   </script>
