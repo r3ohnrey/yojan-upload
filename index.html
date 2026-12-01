@@ -316,6 +316,8 @@
     .q-status { font-size: 0.68rem; font-weight: 600; flex-shrink: 0; color: var(--muted); font-variant-numeric: tabular-nums; }
     .q-status.ok { color: #6fd396; }
     .q-status.err { color: #e58e88; }
+    .qr-note.warn { color: #e2c26b; }
+    .qr-note.err { color: #e58e88; }
     .q-right { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
     .q-cancel {
       width: 18px;
@@ -407,7 +409,7 @@
               <path d="M17 17h4v4h-4z"></path>
             </svg>
           </div>
-          <span class="qr-note">Scan board QR code to pair</span>
+          <span id="qrNote" class="qr-note">Scan board QR code to pair</span>
         </div>
         <div id="connBar" class="conn-bar">
           <span class="conn-dot"></span>
@@ -588,18 +590,24 @@
     requestAnimationFrame(drawUploadBg);
 
     // =========================================================================
-    // WEBRTC P2P CONNECTION TO LOCAL SOUNDBOARD HOST (PEERJS)
+    // WEBRTC P2P CONNECTION TO LOCAL SOUNDBOARD HOST (HEARTBEAT + AUTO-RECONNECT)
     // =========================================================================
     const connBar = document.getElementById('connBar');
     const connText = document.getElementById('connText');
+    const qrNote = document.getElementById('qrNote');
     const dropzone = document.getElementById('dropzone');
     const fileInput = document.getElementById('fileInput');
     const queueEl = document.getElementById('queue');
     const sendBtn = document.getElementById('sendBtn');
 
+    const DEFAULT_QR_NOTE = 'Scan board QR code to pair';
     const CHUNK_SIZE = 64 * 1024;
     const CHUNK_TIMEOUT_MS = 30000;
-    const RECONNECT_DELAYS = [1500, 3000, 5000, 8000, 10000];
+    const HEARTBEAT_MS = 3000;
+    const WATCHDOG_MS = 2000;
+    const PONG_TIMEOUT_IDLE_MS = 8000;
+    const PONG_TIMEOUT_SENDING_MS = 18000;
+    const RECONNECT_DELAYS = [1200, 2500, 4000, 6000, 8000];
 
     let peer = null;
     let conn = null;
@@ -611,6 +619,12 @@
     let connectTimeout = null;
     let reconnectTimer = null;
     let reconnectCount = 0;
+    let heartbeatTimer = null;
+    let watchdogTimer = null;
+    let wakeProbeTimer = null;
+    let lastHostRx = 0;
+    let hostSupportsPong = false;
+    let iceDiscTicks = 0;
     let nextQueueItemId = 1;
     let queueItems = []; // { qid, file, status: 'pending'|'sending'|'sent'|'failed'|'aborted', uploadId, aborted }
     const pendingAcks = new Map();
@@ -625,9 +639,20 @@
 
     const HOST_PEER_ID = getHostPeerId();
 
-    function setConnUI(state, label) {
+    function setNote(text, tone) {
+      if (!qrNote) return;
+      qrNote.textContent = text || DEFAULT_QR_NOTE;
+      qrNote.className = 'qr-note' + (tone ? (' ' + tone) : '');
+    }
+
+    function setConnUI(state, label, noteText) {
       connBar.className = 'conn-bar' + (state === 'ok' ? ' connected' : (state === 'err' ? ' error retryable' : ''));
       connText.textContent = label;
+      if (state === 'ok') {
+        setNote(DEFAULT_QR_NOTE, '');
+      } else if (noteText) {
+        setNote(noteText, state === 'err' ? 'err' : 'warn');
+      }
       updateSendBtnState();
     }
 
@@ -663,27 +688,132 @@
       });
     }
 
+    function stopLinkMonitors() {
+      if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+      if (watchdogTimer) { clearInterval(watchdogTimer); watchdogTimer = null; }
+      if (wakeProbeTimer) { clearTimeout(wakeProbeTimer); wakeProbeTimer = null; }
+      iceDiscTicks = 0;
+    }
+
     function clearConnectTimers() {
-      if (connectTimeout) {
-        clearTimeout(connectTimeout);
-        connectTimeout = null;
+      if (connectTimeout) { clearTimeout(connectTimeout); connectTimeout = null; }
+      if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    }
+
+    function teardownPeer() {
+      stopLinkMonitors();
+      if (conn) {
+        const oldConn = conn;
+        conn = null;
+        try { oldConn.close(); } catch (e) {}
       }
-      if (reconnectTimer) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
+      if (peer) {
+        const oldPeer = peer;
+        peer = null;
+        try { oldPeer.destroy(); } catch (e) {}
       }
     }
 
-    function scheduleAutoReconnect() {
+    function scheduleAutoReconnect(reasonText) {
       if (!HOST_PEER_ID || isConnected || isConnecting || reconnectTimer) return;
+      if (!navigator.onLine) {
+        setConnUI('err', 'Offline', 'No internet — waiting to reconnect');
+        return;
+      }
       const delay = RECONNECT_DELAYS[Math.min(reconnectCount, RECONNECT_DELAYS.length - 1)];
       reconnectCount++;
+      if (reasonText) {
+        setNote(reasonText + ' — reconnecting...', 'warn');
+      }
       reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
         if (!isConnected && !isConnecting && !document.hidden) {
-          connectToHost(true);
+          connectToHost(true, reasonText);
         }
       }, delay);
+    }
+
+    function handleConnectionLost(reason, pillLabel) {
+      const wasActive = isConnected || isConnecting;
+      connectAttemptId++; // invalidate any late callbacks from the dying socket
+      clearConnectTimers();
+      teardownPeer();
+      isConnected = false;
+      isConnecting = false;
+      hostSupportsPong = false;
+      hostPlaying = false;
+      hostBass = 0;
+      targetBars.fill(0);
+      rejectAllAcks(reason || 'Connection lost');
+      const note = reason || 'Host disconnected';
+      setConnUI('err', pillLabel || 'Reconnecting...', note + ' — reconnecting...');
+      if (wasActive || !reconnectTimer) {
+        scheduleAutoReconnect(note);
+      }
+    }
+
+    function sendPingNow() {
+      if (!conn || !isConnected) return false;
+      try {
+        if (!conn.open || (conn.dataChannel && conn.dataChannel.readyState !== 'open')) {
+          handleConnectionLost('Host disconnected', 'Reconnect');
+          return false;
+        }
+        conn.send({ type: 'ping', ts: Date.now() });
+        return true;
+      } catch (e) {
+        handleConnectionLost('Connection lost', 'Reconnect');
+        return false;
+      }
+    }
+
+    function startLinkMonitors(myAttempt, myConn) {
+      stopLinkMonitors();
+      lastHostRx = Date.now();
+      hostSupportsPong = false;
+      iceDiscTicks = 0;
+
+      // Send an immediate probe ping so we know within ~1s if host replies with pong
+      sendPingNow();
+
+      heartbeatTimer = setInterval(() => {
+        if (myAttempt !== connectAttemptId || conn !== myConn || !isConnected) {
+          stopLinkMonitors();
+          return;
+        }
+        if (document.hidden) return;
+        sendPingNow();
+      }, HEARTBEAT_MS);
+
+      watchdogTimer = setInterval(() => {
+        if (myAttempt !== connectAttemptId || conn !== myConn || !isConnected) {
+          stopLinkMonitors();
+          return;
+        }
+        if (!navigator.onLine) {
+          handleConnectionLost('Network offline', 'Offline');
+          return;
+        }
+        let ice = '';
+        let dc = '';
+        try { ice = (myConn.peerConnection && myConn.peerConnection.iceConnectionState) || ''; } catch (e) {}
+        try { dc = (myConn.dataChannel && myConn.dataChannel.readyState) || ''; } catch (e) {}
+
+        if (ice === 'disconnected') iceDiscTicks++;
+        else iceDiscTicks = 0;
+
+        if (!myConn.open || dc === 'closed' || dc === 'closing' || ice === 'failed' || ice === 'closed' || iceDiscTicks >= 2) {
+          handleConnectionLost('Host disconnected', 'Reconnect');
+          return;
+        }
+
+        if (!document.hidden && hostSupportsPong) {
+          const timeoutMs = isSending ? PONG_TIMEOUT_SENDING_MS : PONG_TIMEOUT_IDLE_MS;
+          if ((Date.now() - lastHostRx) > timeoutMs) {
+            handleConnectionLost('Host stopped responding', 'Reconnect');
+          }
+        }
+      }, WATCHDOG_MS);
     }
 
     function ensurePeerJsLoaded() {
@@ -699,40 +829,34 @@
       });
     }
 
-    function connectToHost(isAuto) {
+    function connectToHost(isAuto, reasonHint) {
       if (!HOST_PEER_ID) {
-        setConnUI('err', 'No QR code');
+        setConnUI('err', 'No QR code', 'Scan the Soundboard QR code first');
+        return;
+      }
+      if (!navigator.onLine) {
+        setConnUI('err', 'Offline', 'No internet — waiting to reconnect');
         return;
       }
       if (typeof Peer === 'undefined') {
-        setConnUI('wait', 'Connecting...');
+        setConnUI('wait', 'Connecting...', 'Loading connection module...');
         ensurePeerJsLoaded().then((loaded) => {
           if (loaded) {
-            connectToHost(isAuto);
+            connectToHost(isAuto, reasonHint);
           } else {
-            setConnUI('err', 'Offline — Tap to retry');
-            scheduleAutoReconnect();
+            setConnUI('err', 'Offline', 'Could not reach server — tap to retry');
+            scheduleAutoReconnect('Could not reach server');
           }
         });
         return;
       }
 
       clearConnectTimers();
+      teardownPeer();
       const myAttempt = ++connectAttemptId;
       isConnected = false;
       isConnecting = true;
-      setConnUI('wait', 'Connecting...');
-
-      if (conn) {
-        const oldConn = conn;
-        conn = null;
-        try { oldConn.close(); } catch (e) {}
-      }
-      if (peer) {
-        const oldPeer = peer;
-        peer = null;
-        try { oldPeer.destroy(); } catch (e) {}
-      }
+      setConnUI('wait', isAuto ? 'Reconnecting...' : 'Connecting...', isAuto ? ((reasonHint || 'Connection lost') + ' — reconnecting...') : DEFAULT_QR_NOTE);
 
       let myPeer;
       try {
@@ -749,8 +873,8 @@
         });
       } catch (e) {
         isConnecting = false;
-        setConnUI('err', 'Retry');
-        scheduleAutoReconnect();
+        setConnUI('err', 'Retry', 'Connection error — retrying...');
+        scheduleAutoReconnect('Connection error');
         return;
       }
       peer = myPeer;
@@ -758,9 +882,10 @@
       connectTimeout = setTimeout(() => {
         if (myAttempt !== connectAttemptId || isConnected) return;
         isConnecting = false;
-        setConnUI('err', 'Retry');
-        scheduleAutoReconnect();
-      }, 15000);
+        teardownPeer();
+        setConnUI('err', 'Retry', 'Host timed out — tap or wait to retry');
+        scheduleAutoReconnect('Host timed out');
+      }, 12000);
 
       myPeer.on('open', () => {
         if (myAttempt !== connectAttemptId || peer !== myPeer) return;
@@ -770,18 +895,44 @@
         });
         conn = myConn;
 
+        // Watch WebRTC ICE transitions immediately if available
+        const attachIceListener = () => {
+          try {
+            const pc = myConn.peerConnection;
+            if (pc && !pc._yojanIceBound) {
+              pc._yojanIceBound = true;
+              pc.addEventListener('iceconnectionstatechange', () => {
+                if (myAttempt !== connectAttemptId || conn !== myConn) return;
+                const st = pc.iceConnectionState;
+                if (st === 'failed' || st === 'closed') {
+                  handleConnectionLost('Host disconnected', 'Reconnect');
+                }
+              });
+            }
+          } catch (e) {}
+        };
+        attachIceListener();
+
         myConn.on('open', () => {
           if (myAttempt !== connectAttemptId || conn !== myConn) return;
           clearConnectTimers();
+          attachIceListener();
           isConnected = true;
           isConnecting = false;
           reconnectCount = 0;
           setConnUI('ok', 'Connected');
+          startLinkMonitors(myAttempt, myConn);
         });
 
         myConn.on('data', (msg) => {
           if (myAttempt !== connectAttemptId || conn !== myConn) return;
           if (!msg || typeof msg !== 'object') return;
+          lastHostRx = Date.now();
+
+          if (msg.type === 'pong') {
+            hostSupportsPong = true;
+            return;
+          }
 
           if (msg.type === 'beat') {
             lastBeatRx = Date.now();
@@ -811,22 +962,12 @@
 
         myConn.on('close', () => {
           if (myAttempt !== connectAttemptId || conn !== myConn) return;
-          clearConnectTimers();
-          isConnected = false;
-          isConnecting = false;
-          rejectAllAcks('Connection closed');
-          setConnUI('err', 'Reconnect');
-          scheduleAutoReconnect();
+          handleConnectionLost('Host closed connection', 'Reconnect');
         });
 
         myConn.on('error', () => {
           if (myAttempt !== connectAttemptId || conn !== myConn) return;
-          clearConnectTimers();
-          isConnected = false;
-          isConnecting = false;
-          rejectAllAcks('Connection error');
-          setConnUI('err', 'Retry');
-          scheduleAutoReconnect();
+          handleConnectionLost('Connection interrupted', 'Retry');
         });
       });
 
@@ -836,51 +977,88 @@
           try { myPeer.reconnect(); } catch (e) {}
         } else {
           isConnecting = false;
-          setConnUI('err', 'Reconnect');
-          scheduleAutoReconnect();
+          setConnUI('err', 'Reconnect', 'Signaling disconnected — retrying...');
+          scheduleAutoReconnect('Signaling disconnected');
         }
       });
 
       myPeer.on('error', (err) => {
         if (myAttempt !== connectAttemptId || peer !== myPeer) return;
-        clearConnectTimers();
-        isConnected = false;
-        isConnecting = false;
-        rejectAllAcks('Peer error');
-        const msg = (err && err.type === 'peer-unavailable') ? 'Offline' : 'Retry';
-        setConnUI('err', msg);
-        scheduleAutoReconnect();
+        const type = err && err.type;
+        if (type === 'peer-unavailable') {
+          clearConnectTimers();
+          teardownPeer();
+          isConnected = false;
+          isConnecting = false;
+          rejectAllAcks('Host offline');
+          setConnUI('err', 'Host Offline', 'Board QR closed or refreshed — retrying...');
+          scheduleAutoReconnect('Board not reachable');
+          return;
+        }
+        handleConnectionLost('Connection error', 'Retry');
       });
     }
 
     connBar.addEventListener('click', () => {
-      if (!isConnected && !isConnecting && HOST_PEER_ID) {
+      if (!HOST_PEER_ID) return;
+      if (!isConnected && !isConnecting) {
         reconnectCount = 0;
         connectToHost(false);
+      } else if (isConnected) {
+        // Manual tap while green sends an immediate liveness check
+        sendPingNow();
       }
     });
 
     function triggerWakeReconnect() {
       if (document.hidden || !HOST_PEER_ID) return;
-      const dcClosed = conn && conn.dataChannel && conn.dataChannel.readyState === 'closed';
-      const iceDead = conn && conn.peerConnection &&
-        (conn.peerConnection.iceConnectionState === 'failed' || conn.peerConnection.iceConnectionState === 'closed');
-      if (!isConnected || dcClosed || iceDead) {
-        if (dcClosed || iceDead) {
-          isConnected = false;
-          rejectAllAcks('Connection closed');
+      if (!navigator.onLine) {
+        setConnUI('err', 'Offline', 'No internet — waiting to reconnect');
+        return;
+      }
+      const dcBad = !conn || !conn.open || (conn.dataChannel && conn.dataChannel.readyState !== 'open');
+      const iceBad = !!(conn && conn.peerConnection &&
+        (conn.peerConnection.iceConnectionState === 'failed' ||
+         conn.peerConnection.iceConnectionState === 'closed' ||
+         conn.peerConnection.iceConnectionState === 'disconnected'));
+
+      if (!isConnected || dcBad || iceBad) {
+        if (isConnected && (dcBad || iceBad)) {
+          handleConnectionLost('Woke up disconnected', 'Reconnecting...');
+          return;
         }
         if (!isConnecting) {
           reconnectCount = 0;
-          connectToHost(true);
+          connectToHost(true, 'Reconnecting');
         }
+        return;
+      }
+
+      // Still appears connected after phone wake: send immediate ping & verify pong within 3.5s
+      const probeSentAt = Date.now();
+      if (sendPingNow() && hostSupportsPong) {
+        if (wakeProbeTimer) clearTimeout(wakeProbeTimer);
+        wakeProbeTimer = setTimeout(() => {
+          wakeProbeTimer = null;
+          if (isConnected && lastHostRx < probeSentAt) {
+            handleConnectionLost('Connection went stale', 'Reconnect');
+          }
+        }, 3500);
       }
     }
 
     window.addEventListener('online', triggerWakeReconnect);
+    window.addEventListener('offline', () => {
+      handleConnectionLost('Network offline', 'Offline');
+    });
     window.addEventListener('pageshow', triggerWakeReconnect);
+    window.addEventListener('focus', triggerWakeReconnect);
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden) triggerWakeReconnect();
+    });
+    window.addEventListener('beforeunload', () => {
+      try { if (conn) conn.close(); } catch (e) {}
+      try { if (peer) peer.destroy(); } catch (e) {}
     });
 
     connectToHost(false);
@@ -1179,4 +1357,4 @@
     });
   </script>
 </body>
-</html>
+  </html>
